@@ -105,6 +105,16 @@ The executable is in `build/local/Release`. The ZIP and SHA-256 file go into `di
 
 </details>
 
+## Project credits
+
+[SupersetFish](https://github.com/SupersetFish) created the project, set the recovery requirements and manages releases.
+
+| Release | AI assistant | Contribution |
+| --- | --- | --- |
+| [v0.1.0](https://github.com/SupersetFish/Fuck-OneDrive/releases/tag/v0.1.0) | GPT-5.4 Think | Built the original Windows app, including folder inspection, recovery planning and SHA-256 verification. |
+| [v0.1.0](https://github.com/SupersetFish/Fuck-OneDrive/blob/v0.1.0/AUDIT.md) | GPT-5.5 Think | Audited the original implementation, including file hashing and Windows folder handling. |
+| [v0.2.0](https://github.com/SupersetFish/Fuck-OneDrive/releases/tag/v0.2.0) | [GPT-6.3 Astra](https://github.com/codex) | Redesigned the interface, moved long operations off the UI thread and added recovery safeguards, sandbox tests and automated Windows builds. |
+
 ## License
 
 [MIT](LICENSE) · Independent project by [SupersetFish](https://github.com/SupersetFish). No affiliation with Microsoft.
