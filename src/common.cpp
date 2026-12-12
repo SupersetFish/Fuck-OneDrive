@@ -148,7 +148,8 @@ std::string FormatNowForFilename() {
 
     std::tm localTime{};
     localtime_s(&localTime, &raw);
-    return FormatTime(localTime, "%Y%m%d-%H%M%S");
+    const auto ticks { std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count() };
+    return FormatTime(localTime, "%Y%m%d-%H%M%S") + "-" + std::to_string(ticks % 1000000);
 }
 
 std::string FormatNowForDisplay() {

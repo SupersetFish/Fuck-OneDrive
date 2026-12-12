@@ -1,0 +1,30 @@
+#include <windows.h>
+
+GLFW_ICON ICON "app.ico"
+
+1 VERSIONINFO
+ FILEVERSION 0,2,0,0
+ PRODUCTVERSION 0,2,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "SupersetFish"
+            VALUE "FileDescription", "Fuck OneDrive - Local folder recovery"
+            VALUE "FileVersion", "0.2.0"
+            VALUE "InternalName", "fuck_onedrive"
+            VALUE "OriginalFilename", "fuck_onedrive.exe"
+            VALUE "ProductName", "Fuck OneDrive"
+            VALUE "ProductVersion", "0.2.0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 SupersetFish"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

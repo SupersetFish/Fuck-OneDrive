@@ -1,63 +1,70 @@
 #pragma once
 
-#include "onedrive_recovery.h"
 #include "onedrive_system.h"
-
+#include <array>
 #include <atomic>
-#include <filesystem>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
-class RecoveryApp {
+/** @brief 所有界面状态由主线程维护。后台任务持有只读扫描快照。 */
+class RecoveryApp
+{
   public:
-    RecoveryApp();
+    explicit RecoveryApp(bool demo = false, int page = 0);
     ~RecoveryApp();
-
     void Render();
+    [[nodiscard]] auto Busy() const -> bool { return task_.valid(); }
+    void Cancel() { cancel_.store(true); }
 
   private:
-    void OpenAuditFolder() const;
-    void FinalizeWorkerIfNeeded();
-    void RenderHero();
-    void RenderLeftRail();
-    void RenderRightRail();
-    void RenderStatusCard();
-    void RenderActionCard();
-    void RenderRepairCard();
-    void RenderFoldersCard();
-    void RenderPlanCard();
-    void RenderLogCard();
-    void RunScan();
-    void RunSystemRepair();
-    void ExportCurrentPlan();
-    void StartRecovery();
-    void AppendLog(const std::string& line);
+    enum class Job { Scan, Copy, Repair, Export };
+    struct Result
+    {
+        std::shared_ptr<recovery::ScanResult> scan;
+        recovery::OneDriveEnvironment environment;
+        std::vector<std::string> messages;
+        std::string outcome;
+        bool failed {};
+    };
 
-    recovery::OneDriveEnvironment environment_;
-    recovery::ScanResult scan_;
-    recovery::SystemRepairSummary lastRepairSummary_;
-    bool hasEnvironment_ = false;
-    bool hasScan_ = false;
-    bool hasRepairSummary_ = false;
-    bool stopOneDriveProcess_ = true;
-    bool disableAutoStart_ = true;
-    bool restoreKnownFolders_ = true;
-    bool deleteSourceAfterVerify_ = false;
-
-    std::vector<std::string> logLines_;
-    std::string statusLine_ = "Click Scan to build a recovery plan.";
-    std::filesystem::path lastPlanExportPath_;
-    std::filesystem::path lastSystemAuditPath_;
-    std::filesystem::path lastManifestPath_;
-    std::filesystem::path lastLogPath_;
-
-    std::thread worker_;
-    std::atomic_bool workerRunning_ = false;
-    std::atomic_bool cancelRequested_ = false;
+    void Start(Job job);
+    void Poll();
+    void Log(const std::string& text);
+    void SetScan(std::shared_ptr<recovery::ScanResult> scan);
+    void Filter();
+    void Sidebar();
+    void Overview();
+    void Files();
+    void Settings();
+    void Activity();
+    void Confirmation();
+    void Working();
+    bool demo_ {};
+    int page_ {};
+    int filter_ {};
+    int folder_ { -1 };
+    int modal_ {};
+    float width_ {}, height_ {}, left_ {}, span_ {};
+    std::array<char, 160> query_ {};
+    std::array<char, 16> phrase_ {};
+    recovery::OneDriveEnvironment env_;
+    std::shared_ptr<const recovery::ScanResult> scan_;
+    std::vector<std::size_t> rows_;
+    std::vector<std::size_t> counts_;
+    std::size_t conflicts_ {};
+    std::vector<std::string> log_;
+    std::string status_;
+    bool error_ {};
+    bool remove_ {};
+    bool stop_ {};
+    bool disable_ {};
+    bool restore_ { true };
+    Job job_ { Job::Scan };
+    std::atomic_bool cancel_ {};
+    std::mutex mutex_;
     recovery::ProgressSnapshot progress_;
-    recovery::ExecutionSummary lastSummary_;
-
-    std::mutex stateMutex_;
+    std::future<Result> task_;
 };

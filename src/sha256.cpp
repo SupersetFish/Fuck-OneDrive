@@ -39,7 +39,7 @@ class AlgorithmHandle {
 
 class HashHandle {
   public:
-    HashHandle(BCRYPT_ALG_HANDLE algorithm, const std::vector<unsigned char>& objectBuffer) : objectBuffer_(objectBuffer) {
+    HashHandle(BCRYPT_ALG_HANDLE algorithm, ULONG size) : objectBuffer_(size) {
         const NTSTATUS status = BCryptCreateHash(algorithm, &handle_, objectBuffer_.data(), static_cast<ULONG>(objectBuffer_.size()), nullptr, 0, 0);
         if (status < 0) {
             throw std::runtime_error("BCryptCreateHash failed.");
@@ -89,27 +89,45 @@ std::string BytesToHex(const std::vector<unsigned char>& bytes) {
 
 namespace recovery {
 
-std::string ComputeFileSha256(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        throw std::runtime_error("Unable to open file for hashing.");
+namespace {
+
+/** @brief 持有文件句柄直到校验结束，拒绝并发写入、替换和删除。 */
+class CheckedFile
+{
+  public:
+    explicit CheckedFile(const std::filesystem::path& path, bool allowDelete = false)
+        : handle_ { CreateFileW(path.c_str(), GENERIC_READ | (allowDelete ? DELETE : 0),
+                               FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr) }
+    {
+        if (handle_ == INVALID_HANDLE_VALUE)
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Open for verification");
     }
 
-    AlgorithmHandle algorithm;
-    const ULONG objectLength = GetAlgorithmUlongProperty(algorithm.get(), BCRYPT_OBJECT_LENGTH);
-    const ULONG hashLength = GetAlgorithmUlongProperty(algorithm.get(), BCRYPT_HASH_LENGTH);
-    std::vector<unsigned char> objectBuffer(objectLength, 0);
-    HashHandle hash(algorithm.get(), objectBuffer);
+    CheckedFile(const CheckedFile&) = delete;
+    auto operator=(const CheckedFile&) -> CheckedFile& = delete;
+    ~CheckedFile() { CloseHandle(handle_); }
+    [[nodiscard]] auto Get() const noexcept -> HANDLE { return handle_; }
 
-    std::array<char, 1 << 16> buffer{};
-    while (input) {
-        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const std::streamsize count = input.gcount();
-        if (count <= 0) {
+  private:
+    HANDLE handle_;
+};
+
+/** @brief 一个工作线程共用算法提供程序，每个文件独立构造哈希。 */
+[[nodiscard]] auto Digest(const CheckedFile& input) -> std::string
+{
+    static thread_local AlgorithmHandle algorithm;
+    static thread_local const ULONG objectLength = GetAlgorithmUlongProperty(algorithm.get(), BCRYPT_OBJECT_LENGTH);
+    static thread_local const ULONG hashLength = GetAlgorithmUlongProperty(algorithm.get(), BCRYPT_HASH_LENGTH);
+    HashHandle hash { algorithm.get(), objectLength };
+    std::array<unsigned char, 1 << 16> buffer;
+    for (;;)
+    {
+        DWORD count {};
+        if (!ReadFile(input.Get(), buffer.data(), static_cast<DWORD>(buffer.size()), &count, nullptr))
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Read for verification");
+        if (!count)
             break;
-        }
-
-        const NTSTATUS status = BCryptHashData(hash.get(), reinterpret_cast<PUCHAR>(buffer.data()), static_cast<ULONG>(count), 0);
+        const NTSTATUS status = BCryptHashData(hash.get(), buffer.data(), count, 0);
         if (status < 0) {
             throw std::runtime_error("BCryptHashData failed.");
         }
@@ -122,6 +140,27 @@ std::string ComputeFileSha256(const std::filesystem::path& path) {
     }
 
     return BytesToHex(digest);
+}
+
+}  // namespace
+
+std::string ComputeFileSha256(const std::filesystem::path& path)
+{
+    return Digest(CheckedFile { path });
+}
+
+void RemoveVerifiedSource(const std::filesystem::path& source, const std::filesystem::path& target,
+                          const std::string& expected)
+{
+    if (std::filesystem::equivalent(source, target))
+        throw std::runtime_error("Source and destination identify the same file.");
+    CheckedFile local { target };
+    CheckedFile original { source, true };
+    if (Digest(local) != expected || Digest(original) != expected)
+        throw std::runtime_error("A file changed during verification. Source retained.");
+    FILE_DISPOSITION_INFO disposition { TRUE };
+    if (!SetFileInformationByHandle(original.Get(), FileDispositionInfo, &disposition, sizeof(disposition)))
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Keep source");
 }
 
 }  // namespace recovery

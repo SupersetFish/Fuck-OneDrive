@@ -165,36 +165,6 @@ std::wstring GetKnownFolderPath(const KNOWNFOLDERID& id) {
     return value;
 }
 
-std::wstring ExpandEnvironmentStringValue(const std::wstring& value) {
-    const DWORD required = ExpandEnvironmentStringsW(value.c_str(), nullptr, 0);
-    if (required == 0) {
-        return value;
-    }
-
-    std::wstring expanded(required, L'\0');
-    ExpandEnvironmentStringsW(value.c_str(), expanded.data(), required);
-    while (!expanded.empty() && expanded.back() == L'\0') {
-        expanded.pop_back();
-    }
-    return expanded;
-}
-
-std::wstring ExtractExecutableFromCommand(const std::wstring& command) {
-    if (command.empty()) {
-        return L"";
-    }
-
-    if (command.front() == L'"') {
-        const std::size_t endQuote = command.find(L'"', 1);
-        if (endQuote != std::wstring::npos) {
-            return command.substr(1, endQuote - 1);
-        }
-    }
-
-    const std::size_t separator = command.find(L' ');
-    return separator == std::wstring::npos ? command : command.substr(0, separator);
-}
-
 bool IsProcessRunning(const wchar_t* executableName) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
@@ -250,15 +220,6 @@ json FolderRepairToJson(const recovery::KnownFolderRepairResult& result) {
 }
 
 fs::path DetermineOneDriveExecutable() {
-    const std::wstring startupCommand = QueryRegistryString(HKEY_CURRENT_USER, kRunKeyPath, L"OneDrive").value_or(L"");
-    const fs::path fromStartup = ExpandEnvironmentStringValue(ExtractExecutableFromCommand(startupCommand));
-    if (!fromStartup.empty()) {
-        std::error_code error;
-        if (fs::exists(fromStartup, error) && !error) {
-            return fromStartup;
-        }
-    }
-
     const std::vector<fs::path> candidates = {
         fs::path(GetEnvironmentVariableString(L"LOCALAPPDATA")) / "Microsoft" / "OneDrive" / "OneDrive.exe",
         fs::path(GetEnvironmentVariableString(L"ProgramFiles")) / "Microsoft OneDrive" / "OneDrive.exe",
@@ -266,11 +227,11 @@ fs::path DetermineOneDriveExecutable() {
     };
 
     for (const fs::path& candidate : candidates) {
-        if (candidate.empty()) {
+        if (!candidate.is_absolute()) {
             continue;
         }
         std::error_code error;
-        if (fs::exists(candidate, error) && !error) {
+        if (fs::is_regular_file(candidate, error) && !error) {
             return candidate;
         }
     }
@@ -292,7 +253,7 @@ bool LaunchOneDriveShutdown(const fs::path& executablePath) {
     PROCESS_INFORMATION processInfo{};
 
     const BOOL created = CreateProcessW(
-        nullptr,
+        executablePath.c_str(),
         mutableCommand.data(),
         nullptr,
         nullptr,
@@ -335,7 +296,9 @@ void WriteTextFile(const fs::path& path, const std::string& content) {
     if (!output) {
         throw std::runtime_error("Unable to open output file.");
     }
+    output.exceptions(std::ios::failbit | std::ios::badbit);
     output << content;
+    output.close();
 }
 
 }  // namespace
@@ -407,11 +370,23 @@ SystemRepairSummary RepairSystemState(const ScanResult& scan, const SystemRepair
             folderResult.displayName = spec.displayName;
 
             const std::optional<FolderBinding> binding = FindBinding(scan, spec.kind);
-            folderResult.previousPath = binding.has_value() ? binding->currentPath : fs::path(GetKnownFolderPath(*spec.id));
+            if (!binding || !binding->redirectedToOneDrive)
+                continue;
+            folderResult.previousPath = binding->currentPath;
+            if (!PathsEqual(fs::path(GetKnownFolderPath(*spec.id)), folderResult.previousPath)) {
+                summary.notes.push_back(spec.displayName + std::string(" changed after the scan. Skipped."));
+                continue;
+            }
             folderResult.targetPath = userProfile / spec.localLeaf;
 
             std::error_code directoryError;
             fs::create_directories(folderResult.targetPath, directoryError);
+
+            const auto attributes { GetFileAttributesW(folderResult.targetPath.c_str()) };
+            if (directoryError || attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                summary.notes.push_back(folderResult.displayName + " has no safe local destination. Skipped.");
+                continue;
+            }
 
             const HRESULT hr = SHSetKnownFolderPath(*spec.id, 0, nullptr, folderResult.targetPath.c_str());
             folderResult.shellApiUpdated = SUCCEEDED(hr);
@@ -436,12 +411,13 @@ SystemRepairSummary RepairSystemState(const ScanResult& scan, const SystemRepair
                 folderResult.verified = false;
             }
 
-            if (folderResult.verified) {
+            if (!folderResult.userShellUpdated || !folderResult.shellFoldersUpdated) {
+                folderResult.verified = false;
+                folderResult.message = "Windows could not persist both shell folder entries. Review the system audit.";
+            } else if (folderResult.verified) {
                 folderResult.message = "Folder location now points to the local default path.";
-            } else if (folderResult.message.empty()) {
-                folderResult.message = "Registry fallback was written, but Windows may still need Explorer restart or sign-out.";
             } else {
-                folderResult.message += " Registry fallback was still written.";
+                folderResult.message = "Registry updated. Sign out and scan again to verify the new path.";
             }
 
             if (folderResult.shellApiUpdated || folderResult.userShellUpdated || folderResult.shellFoldersUpdated ||

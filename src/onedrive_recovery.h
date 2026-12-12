@@ -3,6 +3,7 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,7 @@ struct PlanItem {
     std::filesystem::path targetPath;
     std::filesystem::path relativePath;
     std::uint64_t bytes = 0;
+    std::optional<std::filesystem::file_time_type> modified;
     PlannedAction action = PlannedAction::CopyToLocal;
     bool targetExists = false;
     bool offline = false;
@@ -101,7 +103,12 @@ struct ExecutionSummary {
     bool cancelled = false;
 };
 
-ScanResult BuildScanResult();
+/** @brief 仅匹配活动 OneDrive 路径或已有的镜像目录，不把用户的其他路径当作恢复源。 */
+auto ResolveSource(FolderBinding& binding, const std::vector<std::filesystem::path>& roots)
+    -> std::optional<std::filesystem::path>;
+
+/** @brief 取消扫描时放弃未完成的清单，由调用方保留上次结果。 */
+ScanResult BuildScanResult(const std::atomic_bool* cancel = nullptr);
 bool ExportScanToJson(const ScanResult& scan, const std::filesystem::path& outputPath, std::string& errorMessage);
 ExecutionSummary ExecutePlan(
     const ScanResult& scan,

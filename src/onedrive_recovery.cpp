@@ -113,25 +113,24 @@ DWORD GetAttributes(const fs::path& path) {
     return GetFileAttributesW(path.c_str());
 }
 
-bool IsDirectoryReparsePoint(const fs::path& path) {
-    const DWORD attributes = GetAttributes(path);
+/** @brief 只排除符号链接、目录联接等重定向，不误跳过普通云文件占位符。 */
+bool IsPathLink(const fs::path& path, DWORD attributes) {
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         return false;
     }
-    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-}
-
-bool IsOfflineFile(const fs::path& path) {
-    const DWORD attributes = GetAttributes(path);
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_OFFLINE) != 0;
-}
-
-bool IsPlaceholderFile(const fs::path& path) {
-    const DWORD attributes = GetAttributes(path);
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
+    if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT))
         return false;
-    }
-    return (attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN) != 0 || (attributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0;
+    WIN32_FIND_DATAW data {};
+    const auto handle { FindFirstFileW(path.c_str(), &data) };
+    if (handle == INVALID_HANDLE_VALUE)
+        return true;
+    FindClose(handle);
+    return IsReparseTagNameSurrogate(data.dwReserved0) != 0;
+}
+
+bool IsPathLink(const fs::path& path)
+{
+    return IsPathLink(path, GetAttributes(path));
 }
 
 json FolderToJson(const recovery::FolderBinding& folder) {
@@ -203,7 +202,9 @@ void WriteTextFile(const fs::path& path, const std::string& content) {
     if (!output) {
         throw std::runtime_error("Unable to open output file.");
     }
+    output.exceptions(std::ios::failbit | std::ios::badbit);
     output << content;
+    output.close();
 }
 
 std::string BuildSummaryLog(const recovery::ScanResult& scan, const recovery::ExecutionSummary& summary, const recovery::ExecutionOptions& options) {
@@ -278,7 +279,30 @@ std::string DescribeDisposition(ExecutionDisposition disposition) {
     return "Unknown";
 }
 
-ScanResult BuildScanResult() {
+auto ResolveSource(FolderBinding& binding, const std::vector<fs::path>& roots) -> std::optional<fs::path>
+{
+    binding.sourcePath.clear();
+    binding.redirectedToOneDrive = false;
+    if (auto active { FindContainingRoot(binding.currentPath, roots) })
+    {
+        binding.sourcePath = binding.currentPath;
+        binding.redirectedToOneDrive = true;
+        return active;
+    }
+    for (const auto& root : roots)
+    {
+        const auto mirror { root / binding.localDefaultPath.filename() };
+        std::error_code error;
+        if (fs::is_directory(mirror, error))
+        {
+            binding.sourcePath = mirror;
+            return root;
+        }
+    }
+    return std::nullopt;
+}
+
+ScanResult BuildScanResult(const std::atomic_bool* cancel) {
     ScanResult result;
     result.userProfilePath = common::GetUserProfilePath();
 
@@ -302,34 +326,18 @@ ScanResult BuildScanResult() {
             continue;
         }
 
-        std::optional<fs::path> sourceRoot;
-        if (const std::optional<fs::path> currentRoot = FindContainingRoot(binding.currentPath, oneDriveRoots)) {
-            binding.redirectedToOneDrive = true;
-            binding.sourcePath = binding.currentPath;
-            sourceRoot = currentRoot;
-            ++result.redirectedFolderCount;
-        } else {
-            for (const fs::path& root : oneDriveRoots) {
-                const fs::path candidate = root / spec.defaultLeaf;
-                if (fs::exists(candidate, error) && !error) {
-                    binding.sourcePath = candidate;
-                    sourceRoot = root;
-                    break;
-                }
-                error.clear();
-            }
-        }
+        const auto sourceRoot { ResolveSource(binding, oneDriveRoots) };
+        if (binding.redirectedToOneDrive) ++result.redirectedFolderCount;
 
-        if (binding.sourcePath.empty()) {
-            binding.sourcePath = binding.currentPath;
-        }
-
-        binding.sourceExists = fs::exists(binding.sourcePath, error) && !error;
-        error.clear();
-
-        if (binding.sourceExists && !binding.redirectedToOneDrive && PathsEqual(binding.sourcePath, binding.localDefaultPath)) {
+        // 未找到 OneDrive 镜像时，用户自己的自定义路径不是恢复源。
+        binding.sourceExists = sourceRoot.has_value() && fs::is_directory(binding.sourcePath, error) && !error;
+        if (binding.sourceExists && (IsPathLink(binding.sourcePath) ||
+                common::PathStartsWith(binding.localDefaultPath, binding.sourcePath) ||
+                common::PathStartsWith(binding.sourcePath, binding.localDefaultPath))) {
             binding.sourceExists = false;
+            result.warnings.push_back("Skipped linked or overlapping paths for " + binding.displayName + ".");
         }
+        error.clear();
 
         if (result.oneDriveRoot.empty() && sourceRoot.has_value()) {
             result.oneDriveRoot = *sourceRoot;
@@ -349,10 +357,12 @@ ScanResult BuildScanResult() {
         fs::recursive_directory_iterator end;
 
         while (!error && iterator != end) {
+            if (cancel && cancel->load())
+                return {};
             const fs::directory_entry entry = *iterator;
 
             if (entry.is_directory(error)) {
-                if (!error && IsDirectoryReparsePoint(entry.path())) {
+                if (!error && IsPathLink(entry.path())) {
                     iterator.disable_recursion_pending();
                 }
                 error.clear();
@@ -367,7 +377,13 @@ ScanResult BuildScanResult() {
                 continue;
             }
 
-            if (!entry.is_regular_file(error)) {
+            const auto attributes { GetAttributes(entry.path()) };
+            if (attributes == INVALID_FILE_ATTRIBUTES) {
+                result.warnings.push_back("Skipped an inaccessible file: " + common::PathToUtf8(entry.path()));
+                iterator.increment(error);
+                continue;
+            }
+            if (!entry.is_regular_file(error) || IsPathLink(entry.path(), attributes)) {
                 error.clear();
                 iterator.increment(error);
                 continue;
@@ -385,12 +401,19 @@ ScanResult BuildScanResult() {
             item.relativePath = relativePath;
             item.targetPath = binding.localDefaultPath / relativePath;
             item.bytes = entry.file_size(error);
-            error.clear();
+            if (!error)
+                item.modified = entry.last_write_time(error);
+            if (error) {
+                result.warnings.push_back("File metadata unavailable: " + common::PathToUtf8(entry.path()));
+                error.clear();
+                iterator.increment(error);
+                continue;
+            }
             item.targetExists = fs::exists(item.targetPath, error) && !error;
             error.clear();
             item.action = item.targetExists ? PlannedAction::CompareExistingLocal : PlannedAction::CopyToLocal;
-            item.offline = IsOfflineFile(item.sourcePath);
-            item.placeholder = IsPlaceholderFile(item.sourcePath);
+            item.offline = (attributes & FILE_ATTRIBUTE_OFFLINE) != 0;
+            item.placeholder = (attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0;
 
             if (item.targetExists) {
                 item.note = "Local file already exists; execution will compare SHA-256 before deciding.";
@@ -483,6 +506,17 @@ ExecutionSummary ExecutePlan(
         result.actualTargetPath = item.targetPath;
 
         try {
+            for (const auto& path : { item.sourcePath, item.targetPath }) {
+                if (!path.is_absolute() || path.lexically_normal() != path)
+                    throw std::runtime_error("Unsafe path in plan.");
+                for (auto part { path }; part != part.root_path(); part = part.parent_path())
+                    if (IsPathLink(part))
+                        throw std::runtime_error("Skipped a symbolic link or junction.");
+            }
+            if (fs::exists(item.targetPath) && fs::equivalent(item.sourcePath, item.targetPath))
+                throw std::runtime_error("Source and destination identify the same file.");
+            if (item.modified && (fs::last_write_time(item.sourcePath) != *item.modified || fs::file_size(item.sourcePath) != item.bytes))
+                throw std::runtime_error("Source changed since the scan. Please scan again.");
             fs::create_directories(item.targetPath.parent_path());
 
             progress.stage = item.targetExists ? "Comparing" : "Copying";
@@ -537,10 +571,12 @@ ExecutionSummary ExecutePlan(
                 }
             }
 
-            if (options.deleteSourceAfterVerify && result.verified &&
+            if (!cancelRequested.load() && options.deleteSourceAfterVerify && result.verified &&
                 (result.disposition == ExecutionDisposition::Copied || result.disposition == ExecutionDisposition::RenamedCopy ||
                  result.disposition == ExecutionDisposition::SkippedIdentical)) {
-                fs::remove(item.sourcePath);
+                if (item.modified && fs::last_write_time(item.sourcePath) != *item.modified)
+                    throw std::runtime_error("Source timestamp changed. Original retained.");
+                RemoveVerifiedSource(item.sourcePath, result.actualTargetPath, result.sourceHash);
                 result.sourceDeleted = true;
                 ++summary.deletedSourceCount;
                 if (!result.message.empty()) {
@@ -549,6 +585,11 @@ ExecutionSummary ExecutePlan(
                 result.message += "Source file deleted after verification.";
             }
         } catch (const std::exception& ex) {
+            if (result.verified) {
+                if (result.disposition == ExecutionDisposition::Copied) --summary.copiedCount;
+                if (result.disposition == ExecutionDisposition::SkippedIdentical) --summary.skippedCount;
+                if (result.disposition == ExecutionDisposition::RenamedCopy) --summary.renamedCount;
+            }
             result.disposition = ExecutionDisposition::Failed;
             result.message = ex.what();
             ++summary.failedCount;
@@ -581,7 +622,7 @@ ExecutionSummary ExecutePlan(
     for (const ExecutionItemResult& result : summary.itemResults) {
         results.push_back(ResultToJson(result));
     }
-    manifest["results"] = results;
+    manifest["results"] = std::move(results);
 
     WriteTextFile(summary.manifestPath, manifest.dump(2));
     WriteTextFile(summary.logPath, BuildSummaryLog(scan, summary, options));
